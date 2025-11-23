@@ -301,10 +301,6 @@ def predict_on_images(image_paths: List[str], conf: Optional[float] = None):
     for img_path, res in zip(image_paths, results):
         # Extract GPS if present
         gps = extract_gps_from_image(img_path)
-        if gps:
-            print(f"✅ GPS extracted from {os.path.basename(img_path)}: {gps}")
-        else:
-            print(f"⚠️ No GPS in {os.path.basename(img_path)}")
         boxes = []
         names = res.names if hasattr(res, "names") else {}
         for b in res.boxes:  # type: ignore[attr-defined]

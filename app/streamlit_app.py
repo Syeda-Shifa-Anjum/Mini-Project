@@ -16,6 +16,12 @@ import sys
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 from src.inference import predict_on_images
 
+# Check if OCR is available for GPS extraction from image overlays
+try:
+    from src.geo import OCR_AVAILABLE
+except ImportError:
+    OCR_AVAILABLE = False
+
 st.markdown("""
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
 """, unsafe_allow_html=True)
@@ -350,38 +356,34 @@ if st.session_state.active_tab == "📸 Help Cleanup":
             os.makedirs(tmp_dir, exist_ok=True)
             image_paths: List[str] = []
             for f in uploaded_files:
-                # Save raw bytes to preserve EXIF (GPS) metadata from uploaded files
-                try:
-                    raw = f.read()
-                except Exception:
-                    raw = f.getbuffer()
+                # Read original image to preserve EXIF
+                img_bytes = f.read()
+                f.seek(0)  # Reset file pointer
+                
+                # Save original file to preserve EXIF metadata
                 out_path = os.path.join(tmp_dir, f.name)
-                with open(out_path, "wb") as out:
-                    out.write(raw)
+                with open(out_path, "wb") as out_file:
+                    out_file.write(img_bytes)
+                
                 image_paths.append(out_path)
 
             with st.spinner("🔍 Detecting debris with AI..."):
                 results = predict_on_images(image_paths)
-
-            # Display Map Section FIRST (before per-image results)
-            gps_points = [it["gps"] for it in results if it.get("gps") is not None]
-            if len(gps_points) > 0:
-                st.markdown("### 🗺️ Detection Map")
-                first_lat, first_lon = gps_points[0]  # type: ignore[index]
-                m = folium.Map(location=[first_lat, first_lon], tiles="OpenStreetMap", zoom_start=11)
-                for it in results:
-                    if it.get("gps") is not None:
-                        lat, lon = it["gps"]
-                        folium.Marker(
-                            location=[lat, lon],
-                            popup=f"📷 {os.path.basename(it['image_path'])}",
-                            icon=folium.Icon(color="red", icon="camera", prefix='fa'),
-                        ).add_to(m)
-                st_folium(m, width=None, height=400)
-                st.markdown("---")
-            else:
-                st.info("📍 No GPS data in uploaded photos. Enable camera location services to see the map.")
-                st.markdown("---")
+                
+                # Check GPS extraction and provide feedback
+                gps_found = sum(1 for r in results if r.get("gps") is not None)
+                total_images = len(results)
+                
+                if gps_found > 0:
+                    st.success(f"✅ GPS data extracted from {gps_found} out of {total_images} image(s)")
+                    # Show GPS coordinates found
+                    for idx, r in enumerate(results, 1):
+                        if r.get("gps") is not None:
+                            lat, lon = r["gps"]
+                            st.caption(f"📍 Image {idx} ({os.path.basename(r['image_path'])}): {lat:.6f}, {lon:.6f}")
+                else:
+                    st.warning(f"⚠️ No GPS data found in {total_images} image(s). Make sure location services are enabled when taking photos.")
+                    st.info("💡 **Tip:** If your image has GPS coordinates visible in an overlay, the EXIF metadata may have been removed. Try using the original photo file directly from your camera/phone.")
 
             for item in results:
                 st.markdown(f"**📷 {os.path.basename(item['image_path'])}**")
@@ -414,39 +416,10 @@ if st.session_state.active_tab == "📸 Help Cleanup":
                         ),
                         unsafe_allow_html=True,
                     )
-                # Show GPS info and provide registration option only when GPS is present
-                if item.get("gps"):
-                    lat, lon = item["gps"]
-                    st.markdown(
-                        f"<div class='caption'>📍 GPS Location: {lat:.6f}, {lon:.6f}</div>",
-                        unsafe_allow_html=True,
-                    )
-
-                    # Registration button (only for geotagged images)
-                    col_a, col_b = st.columns([3, 1])
-                    with col_b:
-                        reg_key = f"register_{os.path.basename(item['image_path'])}"
-                        if st.button("Register Location", key=reg_key):
-                            import csv
-                            from datetime import datetime
-
-                            os.makedirs(os.path.join("data"), exist_ok=True)
-                            reg_path = os.path.join("data", "registrations.csv")
-                            file_exists = os.path.isfile(reg_path)
-                            with open(reg_path, "a", newline="", encoding="utf-8") as csvf:
-                                writer = csv.writer(csvf)
-                                if not file_exists:
-                                    writer.writerow(["timestamp", "image", "lat", "lon", "labels", "det_conf_mean"])
-                                labels = ",".join([b["label"] for b in item.get("boxes", [])])
-                                confs = [b.get("conf", 0.0) for b in item.get("boxes", [])]
-                                mean_conf = sum(confs) / len(confs) if confs else 0.0
-                                writer.writerow([datetime.utcnow().isoformat(), os.path.basename(item["image_path"]), f"{lat:.6f}", f"{lon:.6f}", labels, f"{mean_conf:.3f}"])
-                            st.success("Location registered ✅")
-                else:
-                    st.markdown(
-                        f"<div class='caption'>📍 GPS Location: Not available (Enable camera/location services)</div>",
-                        unsafe_allow_html=True,
-                    )
+                st.markdown(
+                    f"<div class='caption'>📍 GPS Location: {item['gps'] if item['gps'] else 'Not available (Enable location services)'}</div>",
+                    unsafe_allow_html=True
+                )
                 st.divider()
     
     with col2:
@@ -460,6 +433,86 @@ if st.session_state.active_tab == "📸 Help Cleanup":
         - Higher confidence → fewer, stronger detections
         - Adjust based on your image quality
         """)
+        
+        if uploaded_files:
+            # Collect all GPS points from results
+            gps_points = []
+            for it in results:
+                if it.get("gps") is not None:
+                    gps_points.append(it["gps"])
+            
+            st.markdown("### 🗺️ Detection Map")
+            if len(gps_points) > 0:
+                # Use first GPS point as map center
+                first_lat, first_lon = gps_points[0]
+                
+                # Create map centered on first location
+                m = folium.Map(
+                    location=[first_lat, first_lon], 
+                    tiles="OpenStreetMap", 
+                    zoom_start=13
+                )
+                
+                # Add markers for all images with GPS data
+                for idx, it in enumerate(results):
+                    if it.get("gps") is not None:
+                        lat, lon = it["gps"]
+                        image_name = os.path.basename(it['image_path'])
+                        
+                        # Count detections
+                        num_detections = len(it.get("boxes", []))
+                        plastic_count = sum(1 for b in it.get("boxes", []) if b.get("label", "").lower() == "plastic")
+                        non_plastic_count = num_detections - plastic_count
+                        
+                        # Create popup content
+                        popup_html = f"""
+                        <div style="font-family: Arial; min-width: 200px;">
+                            <h4 style="margin: 5px 0;">📷 {image_name}</h4>
+                            <p style="margin: 5px 0;"><strong>Detections:</strong> {num_detections}</p>
+                            <p style="margin: 5px 0;">🔴 Plastic: {plastic_count}</p>
+                            <p style="margin: 5px 0;">🟠 Non-Plastic: {non_plastic_count}</p>
+                            <p style="margin: 5px 0; font-size: 0.9em; color: #666;">
+                                📍 {lat:.6f}, {lon:.6f}
+                            </p>
+                        </div>
+                        """
+                        
+                        folium.Marker(
+                            location=[lat, lon],
+                            popup=folium.Popup(popup_html, max_width=300),
+                            tooltip=f"📷 {image_name}",
+                            icon=folium.Icon(
+                                color="red" if plastic_count > 0 else "orange",
+                                icon="camera",
+                                prefix="fa"
+                            ),
+                        ).add_to(m)
+                
+                # Display the map
+                st_folium(m, width=None, height=400, returned_objects=[])
+                
+                # Show GPS info
+                st.success(f"✅ Found GPS data in {len(gps_points)} image(s)")
+                for idx, (lat, lon) in enumerate(gps_points, 1):
+                    st.caption(f"📍 Image {idx}: {lat:.6f}, {lon:.6f}")
+            else:
+                st.warning("📍 No GPS data found in uploaded photos.")
+                with st.expander("ℹ️ How to enable GPS mapping"):
+                    st.markdown("""
+                    **GPS data can be extracted from:**
+                    1. **EXIF metadata** - Enable location services when taking photos
+                    2. **Image overlays** - If GPS coordinates are visible in the image text/overlay
+                    
+                    **For image overlay GPS extraction:**
+                    - Install Tesseract OCR: https://github.com/UB-Mannheim/tesseract/wiki
+                    - After installation, restart the app
+                    - The system will automatically extract GPS from text overlays
+                    
+                    **Current status:**
+                    - EXIF extraction: ✅ Active
+                    - OCR extraction: {'✅ Active' if OCR_AVAILABLE else '⚠️ Requires Tesseract installation'}
+                    """)
+                st.info("💡 **Tip:** Make sure your camera/phone has location services enabled when taking photos. GPS data is embedded in the image EXIF metadata.")
 
 elif st.session_state.active_tab == "💙 Donate":
     st.markdown("### 💙 Support Our Ocean Conservation Mission")

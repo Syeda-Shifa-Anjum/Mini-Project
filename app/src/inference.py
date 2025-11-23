@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from typing import List, Optional, Tuple
 from PIL import Image
 import numpy as np
@@ -301,6 +302,8 @@ def predict_on_images(image_paths: List[str], conf: Optional[float] = None):
     for img_path, res in zip(image_paths, results):
         # Extract GPS if present
         gps = extract_gps_from_image(img_path)
+        # Debug output (can be removed in production)
+        # GPS extraction is handled silently - no debug output needed
         boxes = []
         names = res.names if hasattr(res, "names") else {}
         for b in res.boxes:  # type: ignore[attr-defined]
