@@ -16,6 +16,12 @@ import sys
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 from src.inference import predict_on_images
 
+# Check if OCR is available for GPS extraction from image overlays
+try:
+    from src.geo import OCR_AVAILABLE
+except ImportError:
+    OCR_AVAILABLE = False
+
 st.markdown("""
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
 """, unsafe_allow_html=True)
@@ -275,24 +281,23 @@ def draw_boxes(image_path: str, boxes: List[dict]) -> Image.Image:
         font = ImageFont.load_default()
     for b in boxes:
         x1, y1, x2, y2 = [int(v) for v in b["xyxy"]]
-        color = _color_for_class(int(b["cls"]))
+        # Use color based on plastic/non-plastic classification
+        color = _color_for_debris_type(b["label"])
         draw.rectangle([(x1, y1), (x2, y2)], outline=color, width=3)
-        label = f"{b['label']} {b['conf']:.2f}"
+        # Show classification type and confidence
+        label = f"{b['label']} ({b.get('type_conf', b['conf']):.2f})"
         tw, th = draw.textlength(label, font=font), 16
         # label background
         draw.rectangle([(x1, max(0, y1 - th - 4)), (x1 + int(tw) + 8, y1)], fill=(0, 0, 0, 160))
         draw.text((x1 + 4, y1 - th - 2), label, fill=(255, 255, 255), font=font)
     return img
-def _color_for_class(cls_id: int) -> Tuple[int, int, int]:
-    palette = [
-        (39, 76, 119),  # deep blue
-        (51, 92, 103),  # teal
-        (237, 125, 49), # orange
-        (120, 94, 240), # purple
-        (35, 166, 213), # sky
-        (23, 190, 187), # cyan
-    ]
-    return palette[cls_id % len(palette)]
+
+def _color_for_debris_type(debris_type: str) -> Tuple[int, int, int]:
+    """Return color based on debris classification (plastic or non-plastic)"""
+    if debris_type.lower() == "plastic":
+        return (255, 20, 147)  # Deep pink/magenta for plastic
+    else:
+        return (255, 165, 0)  # Orange for non-plastic
 st.markdown("---")
 
 # Main Content Tabs
@@ -332,7 +337,7 @@ st.markdown("---")
 # Conditional rendering based on active tab
 if st.session_state.active_tab == "📸 Help Cleanup":
     st.markdown("### 📸 Upload Photos to Detect Marine Debris")
-    st.markdown("Help us identify and locate marine debris by uploading photos from drones, boats, or shorelines. Our AI will analyze the images in real-time.")
+    st.markdown("Help us identify and locate marine debris by uploading photos from drones, boats, or shorelines. Our AI will analyze the images in real-time and classify debris into **Plastic** and **Non-Plastic** categories.")
     
    
     
@@ -351,13 +356,34 @@ if st.session_state.active_tab == "📸 Help Cleanup":
             os.makedirs(tmp_dir, exist_ok=True)
             image_paths: List[str] = []
             for f in uploaded_files:
-                img = Image.open(f).convert("RGB")
+                # Read original image to preserve EXIF
+                img_bytes = f.read()
+                f.seek(0)  # Reset file pointer
+                
+                # Save original file to preserve EXIF metadata
                 out_path = os.path.join(tmp_dir, f.name)
-                img.save(out_path)
+                with open(out_path, "wb") as out_file:
+                    out_file.write(img_bytes)
+                
                 image_paths.append(out_path)
 
             with st.spinner("🔍 Detecting debris with AI..."):
                 results = predict_on_images(image_paths)
+                
+                # Check GPS extraction and provide feedback
+                gps_found = sum(1 for r in results if r.get("gps") is not None)
+                total_images = len(results)
+                
+                if gps_found > 0:
+                    st.success(f"✅ GPS data extracted from {gps_found} out of {total_images} image(s)")
+                    # Show GPS coordinates found
+                    for idx, r in enumerate(results, 1):
+                        if r.get("gps") is not None:
+                            lat, lon = r["gps"]
+                            st.caption(f"📍 Image {idx} ({os.path.basename(r['image_path'])}): {lat:.6f}, {lon:.6f}")
+                else:
+                    st.warning(f"⚠️ No GPS data found in {total_images} image(s). Make sure location services are enabled when taking photos.")
+                    st.info("💡 **Tip:** If your image has GPS coordinates visible in an overlay, the EXIF metadata may have been removed. Try using the original photo file directly from your camera/phone.")
 
             for item in results:
                 st.markdown(f"**📷 {os.path.basename(item['image_path'])}**")
@@ -367,11 +393,25 @@ if st.session_state.active_tab == "📸 Help Cleanup":
                 else:
                     vis = draw_boxes(item["image_path"], item["boxes"])
                     st.image(vis, use_container_width=True)
+                    
+                    # Count plastic vs non-plastic
+                    plastic_count = sum(1 for b in item["boxes"] if b["label"].lower() == "plastic")
+                    non_plastic_count = len(item["boxes"]) - plastic_count
+                    
+                    # Display statistics
+                    col_stat1, col_stat2 = st.columns(2)
+                    with col_stat1:
+                        st.metric("🔴 Plastic Debris", plastic_count, help="Number of plastic items detected")
+                    with col_stat2:
+                        st.metric("🟠 Non-Plastic Debris", non_plastic_count, help="Number of non-plastic items detected")
+                    
+                    # Display individual detections
+                    st.markdown("**Detections:**")
                     st.markdown(
                         " ".join(
                             [
-                                f"<span class='metric-pill'>{b['label']} · {b['conf']:.2f}</span>"
-                                for b in item["boxes"][:6]
+                                f"<span style='padding: 0.3rem 0.8rem; margin: 0.2rem; border-radius: 20px; background: {'#FF1493' if b['label'].lower() == 'plastic' else '#FFA500'}; color: white; font-weight: 600;'>{b['label'].upper()} ({b.get('type_conf', b['conf']):.2f})</span>"
+                                for b in item["boxes"]
                             ]
                         ),
                         unsafe_allow_html=True,
@@ -395,22 +435,84 @@ if st.session_state.active_tab == "📸 Help Cleanup":
         """)
         
         if uploaded_files:
-            gps_points = [it["gps"] for it in results if it["gps"] is not None]
+            # Collect all GPS points from results
+            gps_points = []
+            for it in results:
+                if it.get("gps") is not None:
+                    gps_points.append(it["gps"])
+            
             st.markdown("### 🗺️ Detection Map")
             if len(gps_points) > 0:
-                first_lat, first_lon = gps_points[0]  # type: ignore[index]
-                m = folium.Map(location=[first_lat, first_lon], tiles="OpenStreetMap", zoom_start=11)
-                for it in results:
-                    if it["gps"] is not None:
+                # Use first GPS point as map center
+                first_lat, first_lon = gps_points[0]
+                
+                # Create map centered on first location
+                m = folium.Map(
+                    location=[first_lat, first_lon], 
+                    tiles="OpenStreetMap", 
+                    zoom_start=13
+                )
+                
+                # Add markers for all images with GPS data
+                for idx, it in enumerate(results):
+                    if it.get("gps") is not None:
                         lat, lon = it["gps"]
+                        image_name = os.path.basename(it['image_path'])
+                        
+                        # Count detections
+                        num_detections = len(it.get("boxes", []))
+                        plastic_count = sum(1 for b in it.get("boxes", []) if b.get("label", "").lower() == "plastic")
+                        non_plastic_count = num_detections - plastic_count
+                        
+                        # Create popup content
+                        popup_html = f"""
+                        <div style="font-family: Arial; min-width: 200px;">
+                            <h4 style="margin: 5px 0;">📷 {image_name}</h4>
+                            <p style="margin: 5px 0;"><strong>Detections:</strong> {num_detections}</p>
+                            <p style="margin: 5px 0;">🔴 Plastic: {plastic_count}</p>
+                            <p style="margin: 5px 0;">🟠 Non-Plastic: {non_plastic_count}</p>
+                            <p style="margin: 5px 0; font-size: 0.9em; color: #666;">
+                                📍 {lat:.6f}, {lon:.6f}
+                            </p>
+                        </div>
+                        """
+                        
                         folium.Marker(
                             location=[lat, lon],
-                            popup=f"📷 {os.path.basename(it['image_path'])}",
-                            icon=folium.Icon(color="red", icon="camera", prefix='fa'),
+                            popup=folium.Popup(popup_html, max_width=300),
+                            tooltip=f"📷 {image_name}",
+                            icon=folium.Icon(
+                                color="red" if plastic_count > 0 else "orange",
+                                icon="camera",
+                                prefix="fa"
+                            ),
                         ).add_to(m)
-                st_folium(m, width=None, height=400)
+                
+                # Display the map
+                st_folium(m, width=None, height=400, returned_objects=[])
+                
+                # Show GPS info
+                st.success(f"✅ Found GPS data in {len(gps_points)} image(s)")
+                for idx, (lat, lon) in enumerate(gps_points, 1):
+                    st.caption(f"📍 Image {idx}: {lat:.6f}, {lon:.6f}")
             else:
-                st.warning("📍 No GPS data found in uploaded photos. Enable camera location services to see pins on the map.")
+                st.warning("📍 No GPS data found in uploaded photos.")
+                with st.expander("ℹ️ How to enable GPS mapping"):
+                    st.markdown("""
+                    **GPS data can be extracted from:**
+                    1. **EXIF metadata** - Enable location services when taking photos
+                    2. **Image overlays** - If GPS coordinates are visible in the image text/overlay
+                    
+                    **For image overlay GPS extraction:**
+                    - Install Tesseract OCR: https://github.com/UB-Mannheim/tesseract/wiki
+                    - After installation, restart the app
+                    - The system will automatically extract GPS from text overlays
+                    
+                    **Current status:**
+                    - EXIF extraction: ✅ Active
+                    - OCR extraction: {'✅ Active' if OCR_AVAILABLE else '⚠️ Requires Tesseract installation'}
+                    """)
+                st.info("💡 **Tip:** Make sure your camera/phone has location services enabled when taking photos. GPS data is embedded in the image EXIF metadata.")
 
 elif st.session_state.active_tab == "💙 Donate":
     st.markdown("### 💙 Support Our Ocean Conservation Mission")

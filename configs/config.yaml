@@ -35,5 +35,22 @@ inference:
 ui:
   map_tiles: "OpenStreetMap"
 
+# Plastic/Non-Plastic Classifier Configuration
+classifier:
+  # Paths to your labeled dataset folders
+  # Place plastic images in the plastic_dir folder
+  # Place non-plastic images in the non_plastic_dir folder
+  plastic_dir: "data/classifier/plastic"
+  non_plastic_dir: "data/classifier/non_plastic"
+  
+  # Path to trained classifier model (will be created after training)
+  model_path: "models/classifier/plastic_classifier_best.pt"
+  
+  # Training parameters
+  epochs: 20
+  batch_size: 32
+  learning_rate: 0.001
+  device: auto  # auto, cuda, or cpu
+
 
 
